@@ -168,7 +168,14 @@ export async function restoreSkillLinks(syncDir: string, target: SkillLinkTarget
         // The OS resolves a relative link from the link's real folder, so build it from realpaths on both sides.
         const realSkills = (await realpathIfExists(toolSkills)) ?? toolSkills;
         const realTarget = path.join((await realpathIfExists(agentsSkills)) ?? agentsSkills, skill);
-        await fs.symlink(path.relative(realSkills, realTarget), linkPath, "dir");
+        try {
+          await fs.symlink(path.relative(realSkills, realTarget), linkPath, "dir");
+        } catch (err) {
+          if (process.platform !== "win32" || !isErrno(err, "EPERM")) throw err;
+          // Windows only lets elevated users or Developer Mode create symlinks, but junctions need no privilege.
+          // They are absolute by nature and lstat/realpath treat them like symlinks, so scan and restore keep working.
+          await fs.symlink(realTarget, linkPath, "junction");
+        }
       } catch (err) {
         if (!isErrno(err, "EPERM", "EACCES")) throw err;
         console.warn(`Skipping skill link "${link}": not allowed to create symlinks (${(err as Error).message})`);
