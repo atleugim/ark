@@ -11,7 +11,7 @@ import { LINKS_FILE, restoreSkillLinks, scanSkillLinks, writeLinksManifest } fro
 import { copyFiles, isBlocked, isErrno, listFiles, listTopLevel, normalizeUserPath, uniqueByKey } from "./sync.ts";
 
 const usage =
-  "Usage: ark init <git-url>\n       ark <backup|restore> [--tool claude|copilot|opencode|pi] [--dry-run] [--prune] [--include <path>]... [--exclude <path>]...\n       ark -h|--help\nThe repo lives in ~/.ark/repo (--dir <path> overrides it). ~/.agents (skills/, docs/ and .skill-lock.json) is also synced on every backup/restore. Without --tool, backup processes every tool that is installed or already in the repo (claude, copilot, opencode, pi); restore uses claude. --include (backup only) adds a file or folder (relative to the selected tool's folder) to the backup and saves it in ~/.ark/config.json for later runs; repeat it for several. --exclude skips a file or folder (relative to the selected tool's folder) for this run only; repeat it for several. On backup, --include and --exclude need --tool. Files removed from a synced folder are removed on the other side too (restore saves them to ~/.ark/backups first). --prune also removes an allowlisted entry that is missing entirely at the source from the destination (backup: the repo copy; restore: the local copy, saved to ~/.ark/backups first).";
+  "Usage: ark init <git-url>\n       ark <backup|restore> [--tool claude|copilot|opencode|pi] [--dry-run] [--prune] [--include <path>]... [--exclude <path>]...\n       ark -h|--help\nThe repo lives in ~/.ark/repo (--dir <path> overrides it). ~/.agents (skills/, docs/ and .skill-lock.json) is also synced on every backup/restore. Without --tool, backup processes every tool that is installed or already in the repo (claude, copilot, opencode, pi); restore processes every tool that has a folder in the repo. --include (backup only) adds a file or folder (relative to the selected tool's folder) to the backup and saves it in ~/.ark/config.json for later runs; repeat it for several. --exclude skips a file or folder (relative to the selected tool's folder) for this run only; repeat it for several. --include and --exclude need --tool. Files removed from a synced folder are removed on the other side too (restore saves them to ~/.ark/backups first). --prune also removes an allowlisted entry that is missing entirely at the source from the destination (backup: the repo copy; restore: the local copy, saved to ~/.ark/backups first).";
 
 async function main(): Promise<void> {
   const { values, positionals } = parseArgs({
@@ -45,8 +45,8 @@ async function main(): Promise<void> {
     }
   };
   if (values.include.length > 0 && command !== "backup") throw new Error("--include only applies to backup");
-  if (command === "backup" && values.tool === undefined && (values.include.length > 0 || values.exclude.length > 0)) {
-    throw new Error("--include and --exclude need --tool when backing up: their paths are relative to one tool's folder");
+  if (values.tool === undefined && (values.include.length > 0 || values.exclude.length > 0)) {
+    throw new Error(`--include and --exclude need --tool when ${command === "backup" ? "backing up" : "restoring"}: their paths are relative to one tool's folder`);
   }
   const exclude = values.exclude.map((item) => checkPath(item, "--exclude", false));
   const runIncludes = values.include.map((item) => checkPath(item, "--include", adapters[values.tool!].blocked));
@@ -85,7 +85,19 @@ async function main(): Promise<void> {
     }
     return found;
   };
-  const tools = command === "backup" && values.tool === undefined ? await applicableTools() : [values.tool ?? "claude"];
+  const repoTools = async () => {
+    const found: string[] = [];
+    for (const name of Object.keys(adapters)) {
+      if (await exists(path.join(syncDir, name))) found.push(name);
+    }
+    if (found.length === 0) {
+      throw new Error(`No tool to restore: none of ${Object.keys(adapters).join(", ")} has a folder in "${syncDir}". Run "ark backup" on the machine that has the config.`);
+    }
+    return found;
+  };
+  // Pull once, before detection, so tool folders that only exist on the remote are found.
+  if (command === "restore" && gitBacked && !dryRun) await gitPull(syncDir);
+  const tools = values.tool !== undefined ? [values.tool] : command === "backup" ? await applicableTools() : await repoTools();
 
   for (const [index, tool] of tools.entries()) {
     const adapter = adapters[tool];
@@ -136,7 +148,6 @@ async function main(): Promise<void> {
         await addIncludes(homedir, adapter.name, runIncludes.map((item) => item.split(path.sep).join("/")));
       }
     } else {
-      if (gitBacked && !dryRun) await gitPull(syncDir);
       await fs.stat(remote).catch((err: unknown) => {
         throw isErrno(err, "ENOENT") ? new Error(`Folder "${remote}" does not exist. Run "ark init <git-url>" first, and "ark backup" on the machine that has the config.`) : err;
       });
@@ -149,7 +160,8 @@ async function main(): Promise<void> {
       changes = await copyFiles(remote, local, entries, { dryRun, backupDir, transform: restoreTransform, exclude, pruneEntries, filter, pruneMissing: values.prune });
       // Only updates and deletes replace existing local files.
       if (!dryRun && changes.some((change) => change.kind !== "new")) savedBackupDirs.push(backupDir);
-      for (const globalAdapter of globalAdapters) {
+      // ~/.agents is shared by all tools, so only the first one restores it.
+      for (const globalAdapter of index === 0 ? globalAdapters : []) {
         const globalRemote = path.join(syncDir, globalAdapter.name);
         const globalLocal = globalAdapter.resolveHome(process.env, homedir);
         const globalBackupDir = path.join(homedir, ".ark", "backups", globalAdapter.name, stamp);
