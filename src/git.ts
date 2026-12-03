@@ -59,6 +59,22 @@ export async function exportCommit(dir: string, rev: string): Promise<{ dir: str
   }
 }
 
+const BACKUP_SUBJECT = /^sync\(([^()]+)\): (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/;
+
+// Backup commits on HEAD, newest first. Local history only: it never fetches or pulls.
+// Subjects are matched strictly so a hand-written "sync(claude): fix typo" is not listed.
+export async function listBackups(dir: string, tool?: string): Promise<{ hash: string; date: string; tool: string }[]> {
+  const hasHead = await git(dir, ["rev-parse", "--verify", "-q", "HEAD"]).then(() => true, () => false);
+  if (!hasHead) return [];
+  const rows: { hash: string; date: string; tool: string }[] = [];
+  for (const line of (await git(dir, ["log", "--format=%h%x09%s", "HEAD", "--"])).split("\n")) {
+    const tab = line.indexOf("\t");
+    const match = BACKUP_SUBJECT.exec(line.slice(tab + 1));
+    if (tab > 0 && match && (tool === undefined || match[1] === tool)) rows.push({ hash: line.slice(0, tab), date: match[2], tool: match[1] });
+  }
+  return rows;
+}
+
 export async function gitPull(dir: string): Promise<void> {
   await git(dir, ["pull", "--ff-only"]);
 }
