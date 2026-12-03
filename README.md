@@ -49,6 +49,7 @@ ark backup --tool pi  # ~/.pi/agent -> ~/.ark/repo/pi, commit, push
 ark backup --dry-run   # list changes without writing anything
 ark restore            # git pull --ff-only, then every tool folder in the repo -> local config (also prunes, see Deletions)
 ark restore --dry-run  # list changes without writing anything
+ark restore --commit <rev>  # restore from that commit of the repo (no pull, repo untouched)
 ark backup --tool copilot --prune --dry-run  # preview removing entries missing locally from the repo copy
 ark backup --tool copilot --prune            # do it (e.g. with ~/.copilot gone, removes the synced entries from <repo>/copilot)
 ark backup --prune --dry-run                 # without --tool: preview cleaning up a tool that is no longer installed
@@ -66,6 +67,7 @@ ark restore --tool claude --exclude skills/scratch  # skip this path for this ru
 - `--include <path>`: `backup` only, and it needs `--tool` (paths are relative to one tool's folder); add a file or folder from the selected tool's config to the backup and save it in `~/.ark/config.json` for later runs. Repeat it for several paths. `restore --include` is rejected. The path does not need to exist locally. Nothing is saved with `--dry-run`. It does not apply to `~/.agents`.
 - `--exclude <path>`: `backup` and `restore`, both need `--tool`; skip a file or folder in the selected tool's config for this run only (never saved). Repeat it for several paths. It does not apply to `~/.agents`.
 - `--prune`: `backup` and `restore`; also remove an allowlist or include entry that is missing entirely at the source from the destination (see Deletions). `backup --prune` deletes it from the repo copy; `restore --prune` deletes it from the local config, saving the files to `~/.ark/backups` first. Without it, such an entry is left alone.
+- `--commit <rev>`: `restore` only, and the repo must be a git repository. Restore from that commit (any rev git accepts: SHA, short SHA, `HEAD~1`, tag) instead of the latest state. It does not run `git pull`, and the repo's HEAD, index and working tree are not touched: the commit is read from git into a temporary folder that is removed afterwards. Everything else works as in a plain `restore` (`--tool`, `--exclude`, `--prune`, `--dry-run`, skill links). It is rejected with `backup` and `init`, with an empty value, with a rev starting with `-` (whether passed as `--commit -x` or `--commit=-x`), with an unknown rev, and with a plain folder that has no `.git`. Local files that the commit does not have are deleted or kept by the same rules as any restore (see Deletions), and the replaced files are saved to `~/.ark/backups` first.
 - `--dry-run`: print what would change (`would new: <file>` / `would update: <file>` / `would delete: <file>` / `would link: skills/<name>`) without writing files.
 
 The local Claude config directory is `~/.claude`, or `CLAUDE_CONFIG_DIR` if set. For `--tool copilot` it is `~/.copilot`, or `COPILOT_HOME` if set. For `--tool opencode` it is `$XDG_CONFIG_HOME/opencode` if `XDG_CONFIG_HOME` is set and not empty, otherwise `~/.config/opencode`. For `--tool pi` it is `~/.pi/agent`, or `PI_CODING_AGENT_DIR` if set and not empty.
@@ -93,8 +95,9 @@ pnpm build
 
 The repo folder is a git repository, so `backup` and `restore` use git.
 
-- `restore` runs `git pull --ff-only` in the repo once, before it detects or copies any tool. If the pull fails (diverged history, no remote, network), it stops with git's error and copies nothing.
+- `restore` (without `--commit`) runs `git pull --ff-only` in the repo once, before it detects or copies any tool. If the pull fails (diverged history, no remote, network), it stops with git's error and copies nothing.
 - `backup` copies, then commits as `sync(<tool>): <ISO 8601 UTC timestamp>`, and pushes with `git push --set-upstream origin HEAD` (plain `git push` once an upstream is set). Each processed tool gets its own commit (a tool with nothing to commit gets none), and with a remote each one is pushed. A tool's commit includes the tool's allowlist and includes under `<repo>/<tool>` (including removals of files that `backup` deleted) and, for tools that declare `skillLinks` (today Claude, OpenCode and Pi), `<repo>/links.json` (see "Skill links"). The first processed tool's commit also includes the changes under `<repo>/agents/skills/`, `<repo>/agents/docs/` and `<repo>/agents/.skill-lock.json`. Other files in `<repo>/<tool>` are left alone. With no changes it does not commit, but it still pushes so an earlier failed push is retried. `backup` does not pull first: run `restore` before `backup` when another machine may have pushed.
+- `restore --commit <rev>` never pulls and never writes to the repo; it only reads that commit.
 - `--dry-run` runs no git writes. `backup` prints `would commit` if there would be changes; `restore` skips the git pull.
 - Your existing git identity is used. The repo is trusted: git runs its hooks and config. Conflicts are never resolved automatically: if a pull or push fails, resolve it by hand with git in the repo, then run the command again.
 - A plain folder at the repo path (no `.git`) still works for `backup` and `restore` without git.

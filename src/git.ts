@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { isErrno } from "./sync.ts";
 
@@ -17,9 +18,9 @@ export async function isGitBacked(dir: string): Promise<boolean> {
 
 // Literal pathspecs keep synced file names from being read as pathspec magic; no optional
 // locks keeps read-only calls (status) from refreshing .git/index.
-function git(dir: string, args: string[]): Promise<string> {
+function git(dir: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile("git", ["--literal-pathspecs", "--no-optional-locks", "-C", dir, ...args], (err, stdout, stderr) => {
+    execFile("git", ["--literal-pathspecs", "--no-optional-locks", "-C", dir, ...args], { env: env && { ...process.env, ...env } }, (err, stdout, stderr) => {
       if (err) reject(new Error(stderr.trim() || err.message));
       else resolve(stdout);
     });
@@ -34,6 +35,28 @@ export function gitClone(url: string, dir: string): Promise<void> {
       else resolve();
     });
   });
+}
+
+// Writes the files of a commit to a temp dir without touching the repo's HEAD, index or working tree.
+// A throwaway index plus checkout-index (not `git archive`) so .gitattributes export-ignore/export-subst cannot drop or alter files.
+export async function exportCommit(dir: string, rev: string): Promise<{ dir: string; cleanup: () => Promise<void> }> {
+  // --end-of-options keeps a rev like "-x" from being read as an option; the full SHA is used from here on.
+  const sha = (await git(dir, ["rev-parse", "--verify", "--end-of-options", `${rev}^{commit}`]).catch((err: unknown) => {
+    throw new Error(`Unknown commit "${rev}" in "${dir}"`, { cause: err });
+  })).trim();
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "ark-commit-"));
+  const cleanup = () => fs.rm(tmp, { recursive: true, force: true });
+  try {
+    const env = { GIT_INDEX_FILE: path.join(tmp, "index") };
+    await git(dir, ["read-tree", sha], env);
+    const out = path.join(tmp, "tree");
+    await fs.mkdir(out);
+    await git(dir, ["checkout-index", "-a", `--prefix=${out}${path.sep}`], env);
+    return { dir: out, cleanup };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
 }
 
 export async function gitPull(dir: string): Promise<void> {
