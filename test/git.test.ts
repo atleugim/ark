@@ -1708,6 +1708,25 @@ test("restore --list on a repo without commits prints a message", opts, async (t
   assert.equal(res.stdout, "No backups found.\n");
 });
 
+test("restore --list propagates git failures other than an unborn HEAD", opts, async (t) => {
+  const { home, claudeDir, sync } = await setup(t);
+  await initRepo(sync);
+  await fs.writeFile(path.join(sync, ".git", "HEAD"), "garbage\n");
+  const res = await runCli(["restore", "--list", "--dir", sync], claudeDir, home);
+  assert.notEqual(res.code, 0);
+  assert.ok(!res.stdout.includes("No backups found."), res.stdout);
+});
+
+test("restore --list propagates a corrupt branch ref instead of reporting no backups", opts, async (t) => {
+  const { home, claudeDir, sync } = await setup(t);
+  await initRepo(sync);
+  const ref = git(sync, "symbolic-ref", "HEAD");
+  await fs.writeFile(path.join(sync, ".git", ref), "zzzz\n");
+  const res = await runCli(["restore", "--list", "--dir", sync], claudeDir, home);
+  assert.notEqual(res.code, 0);
+  assert.ok(!res.stdout.includes("No backups found."), res.stdout);
+});
+
 test("restore --list does not pull or change anything", opts, async (t) => {
   const { home, claudeDir, sync, c } = await listSetup(t);
   const bare = path.join(home, "remote.git");
