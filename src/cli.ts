@@ -6,12 +6,12 @@ import { parseArgs } from "node:util";
 import { adapters, globalAdapters } from "./adapters/index.ts";
 import type { ToolAdapter } from "./adapters/types.ts";
 import { addIncludes, readIncludes, resolveRepoDir, saveRepoDir } from "./config.ts";
-import { commitAndPush, exportCommit, gitClone, gitPull, hasChanges, isGitBacked } from "./git.ts";
+import { commitAndPush, exportCommit, gitClone, gitPull, hasChanges, isGitBacked, listBackups } from "./git.ts";
 import { LINKS_FILE, restoreSkillLinks, scanSkillLinks, writeLinksManifest } from "./links.ts";
 import { copyFiles, isBlocked, isErrno, listFiles, listTopLevel, normalizeUserPath, uniqueByKey } from "./sync.ts";
 
 const usage =
-  "Usage: ark init <git-url>\n       ark <backup|restore> [--tool claude|copilot|opencode|pi] [--dry-run] [--prune] [--include <path>]... [--exclude <path>]... [--commit <rev>]\n       ark -h|--help\nThe repo lives in ~/.ark/repo (--dir <path> overrides it). ~/.agents (skills/, docs/ and .skill-lock.json) is also synced on every backup/restore. Without --tool, backup processes every tool that is installed or already in the repo (claude, copilot, opencode, pi); restore processes every tool that has a folder in the repo. --include (backup only) adds a file or folder (relative to the selected tool's folder) to the backup and saves it in ~/.ark/config.json for later runs; repeat it for several. --exclude skips a file or folder (relative to the selected tool's folder) for this run only; repeat it for several. --include and --exclude need --tool. Files removed from a synced folder are removed on the other side too (restore saves them to ~/.ark/backups first). --commit <rev> (restore only) restores from that commit of the git-backed repo instead of its latest state: it does not pull and leaves the repo's HEAD and working tree untouched. --prune also removes an allowlisted entry that is missing entirely at the source from the destination (backup: the repo copy; restore: the local copy, saved to ~/.ark/backups first).";
+  "Usage: ark init <git-url>\n       ark <backup|restore> [--tool claude|copilot|opencode|pi] [--dry-run] [--prune] [--include <path>]... [--exclude <path>]... [--commit <rev>]\n       ark restore --list [--tool claude|copilot|opencode|pi]\n       ark -h|--help\nThe repo lives in ~/.ark/repo (--dir <path> overrides it). ~/.agents (skills/, docs/ and .skill-lock.json) is also synced on every backup/restore. Without --tool, backup processes every tool that is installed or already in the repo (claude, copilot, opencode, pi); restore processes every tool that has a folder in the repo. --include (backup only) adds a file or folder (relative to the selected tool's folder) to the backup and saves it in ~/.ark/config.json for later runs; repeat it for several. --exclude skips a file or folder (relative to the selected tool's folder) for this run only; repeat it for several. --include and --exclude need --tool. Files removed from a synced folder are removed on the other side too (restore saves them to ~/.ark/backups first). --commit <rev> (restore only) restores from that commit of the git-backed repo instead of its latest state: it does not pull and leaves the repo's HEAD and working tree untouched. --list (restore only) prints the repo's backup commits (`<short hash>  <date>  <tool>`, newest first; --tool filters) so you can pick one for --commit; it reads local history only, without pulling, and changes nothing. --prune also removes an allowlisted entry that is missing entirely at the source from the destination (backup: the repo copy; restore: the local copy, saved to ~/.ark/backups first).";
 
 async function main(): Promise<void> {
   const { values, positionals } = parseArgs({
@@ -20,6 +20,7 @@ async function main(): Promise<void> {
       tool: { type: "string" },
       dir: { type: "string" },
       commit: { type: "string" },
+      list: { type: "boolean", default: false },
       "dry-run": { type: "boolean", default: false },
       prune: { type: "boolean", default: false },
       include: { type: "string", multiple: true, default: [] },
@@ -45,6 +46,13 @@ async function main(): Promise<void> {
       throw new Error(`${label}: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
+  if (values.list) {
+    if (command !== "restore") throw new Error("--list only applies to restore");
+    if (values.commit !== undefined) throw new Error("--list cannot be combined with --commit");
+    if (values["dry-run"]) throw new Error("--list cannot be combined with --dry-run");
+    if (values.prune) throw new Error("--list cannot be combined with --prune");
+    if (values.include.length > 0 || values.exclude.length > 0) throw new Error("--list cannot be combined with --include or --exclude");
+  }
   if (values.include.length > 0 && command !== "backup") throw new Error("--include only applies to backup");
   if (values.tool === undefined && (values.include.length > 0 || values.exclude.length > 0)) {
     throw new Error(`--include and --exclude need --tool when ${command === "backup" ? "backing up" : "restoring"}: their paths are relative to one tool's folder`);
@@ -77,6 +85,13 @@ async function main(): Promise<void> {
   });
   const gitBacked = await isGitBacked(syncDir);
   if (commit !== undefined && !gitBacked) throw new Error(`--commit needs a git-backed repo, but "${syncDir}" is not one`);
+  if (values.list) {
+    if (!gitBacked) throw new Error(`--list needs a git-backed repo, but "${syncDir}" is not one`);
+    const backups = await listBackups(syncDir, values.tool);
+    if (backups.length === 0) console.log("No backups found.");
+    for (const { hash, date, tool } of backups) console.log(`${hash}  ${date}  ${tool}`);
+    return;
+  }
   const exported = commit !== undefined ? await exportCommit(syncDir, commit) : undefined;
   try {
     // Everything restore reads comes from the exported commit when --commit is given.

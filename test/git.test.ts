@@ -1660,3 +1660,121 @@ test("--commit is rejected with backup, init, an empty value, a dash rev and a n
   await assert.rejects(fs.stat(path.join(home, ".ark")));
   await assert.rejects(fs.stat(path.join(home, ".agents")));
 });
+
+async function listSetup(t: TestContext) {
+  const ctx = await plainSetup(t);
+  await fs.rm(ctx.sync, { recursive: true });
+  await initRepo(ctx.sync);
+  const sync = ctx.sync;
+  const commit = async (subject: string, file: string, body: string) => {
+    await writeFile(path.join(sync, file), body);
+    git(sync, "add", "-A");
+    git(sync, "commit", "-q", "-m", subject);
+    return git(sync, "rev-parse", "--short", "HEAD");
+  };
+  const a = await commit("sync(claude): 2026-01-01T00:00:00.000Z", "claude/CLAUDE.md", "one");
+  await commit("sync(claude): fix typo", "claude/x.md", "x");
+  const b = await commit("sync(opencode): 2026-01-02T00:00:00.000Z", "opencode/o.md", "o");
+  await commit("manual change", "claude/y.md", "y");
+  const c = await commit("sync(claude): 2026-01-03T00:00:00.000Z", "claude/CLAUDE.md", "three");
+  return { ...ctx, a, b, c };
+}
+
+test("restore --list prints only backup commits, newest first, and the hashes work with --commit", opts, async (t) => {
+  const { home, claudeDir, sync, a, b, c } = await listSetup(t);
+  const res = await runCli(["restore", "--list", "--dir", sync], claudeDir, home);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stdout, `${c}  2026-01-03T00:00:00.000Z  claude\n${b}  2026-01-02T00:00:00.000Z  opencode\n${a}  2026-01-01T00:00:00.000Z  claude\n`);
+  for (const hash of [a, b, c]) {
+    const out = await runCli(["restore", "--tool", "claude", "--commit", hash, "--dir", sync], claudeDir, home);
+    assert.equal(out.code, 0, out.stderr);
+  }
+});
+
+test("restore --list --tool filters and reports when nothing matches", opts, async (t) => {
+  const { home, claudeDir, sync, a, c } = await listSetup(t);
+  const res = await runCli(["restore", "--list", "--tool", "claude", "--dir", sync], claudeDir, home);
+  assert.equal(res.stdout, `${c}  2026-01-03T00:00:00.000Z  claude\n${a}  2026-01-01T00:00:00.000Z  claude\n`);
+  const none = await runCli(["restore", "--list", "--tool", "pi", "--dir", sync], claudeDir, home);
+  assert.equal(none.code, 0, none.stderr);
+  assert.equal(none.stdout, "No backups found.\n");
+});
+
+test("restore --list on a repo without commits prints a message", opts, async (t) => {
+  const { home, claudeDir, sync } = await setup(t);
+  await initRepo(sync);
+  const res = await runCli(["restore", "--list", "--dir", sync], claudeDir, home);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stdout, "No backups found.\n");
+});
+
+test("restore --list propagates git failures other than an unborn HEAD", opts, async (t) => {
+  const { home, claudeDir, sync } = await setup(t);
+  await initRepo(sync);
+  await fs.writeFile(path.join(sync, ".git", "HEAD"), "garbage\n");
+  const res = await runCli(["restore", "--list", "--dir", sync], claudeDir, home);
+  assert.notEqual(res.code, 0);
+  assert.ok(!res.stdout.includes("No backups found."), res.stdout);
+});
+
+test("restore --list propagates a corrupt branch ref instead of reporting no backups", opts, async (t) => {
+  const { home, claudeDir, sync } = await setup(t);
+  await initRepo(sync);
+  const ref = git(sync, "symbolic-ref", "HEAD");
+  await fs.writeFile(path.join(sync, ".git", ref), "zzzz\n");
+  const res = await runCli(["restore", "--list", "--dir", sync], claudeDir, home);
+  assert.notEqual(res.code, 0);
+  assert.ok(!res.stdout.includes("No backups found."), res.stdout);
+});
+
+test("restore --list does not pull or change anything", opts, async (t) => {
+  const { home, claudeDir, sync, c } = await listSetup(t);
+  const bare = path.join(home, "remote.git");
+  git(home, "init", "-q", "--bare", "-b", "main", bare);
+  git(sync, "remote", "add", "origin", bare);
+  git(sync, "push", "-q", "-u", "origin", "main");
+  const other = path.join(home, "other");
+  git(home, "clone", "-q", bare, other);
+  git(other, "commit", "-q", "--allow-empty", "-m", "sync(claude): 2026-02-01T00:00:00.000Z");
+  git(other, "push", "-q");
+  const head = git(sync, "rev-parse", "HEAD");
+  const status = git(sync, "status", "--porcelain");
+  const local = await fs.readFile(path.join(claudeDir, "rules", "a.md"), "utf8");
+  const res = await runCli(["restore", "--list", "--dir", sync], claudeDir, home);
+  assert.equal(res.code, 0, res.stderr);
+  assert.ok(!res.stdout.includes("2026-02-01"), res.stdout);
+  assert.ok(res.stdout.startsWith(c), res.stdout);
+  assert.equal(git(sync, "rev-parse", "HEAD"), head);
+  assert.equal(git(sync, "status", "--porcelain"), status);
+  assert.equal(await fs.readFile(path.join(claudeDir, "rules", "a.md"), "utf8"), local);
+  await assert.rejects(fs.stat(path.join(home, ".ark", "backups")));
+});
+
+test("--list is rejected with incompatible options and with a non-git dir", opts, async (t) => {
+  const { home, claudeDir, sync } = await listSetup(t);
+  const head = git(sync, "rev-parse", "HEAD");
+  const cases: { args: string[]; message: RegExp }[] = [
+    { args: ["backup", "--list"], message: /--list only applies to restore/ },
+    { args: ["init", "https://example.invalid/r.git", "--list"], message: /--list only applies to restore/ },
+    { args: ["restore", "--list", "--commit", "X"], message: /--list cannot be combined with --commit/ },
+    { args: ["restore", "--list", "--dry-run"], message: /--list cannot be combined with --dry-run/ },
+    { args: ["restore", "--list", "--prune"], message: /--list cannot be combined with --prune/ },
+    { args: ["restore", "--list", "--tool", "claude", "--include", "x"], message: /--list cannot be combined with --include or --exclude/ },
+    { args: ["restore", "--list", "--tool", "claude", "--exclude", "x"], message: /--list cannot be combined with --include or --exclude/ },
+  ];
+  for (const { args, message } of cases) {
+    const res = await runCli([...args, "--dir", sync], claudeDir, home);
+    assert.notEqual(res.code, 0, args.join(" "));
+    assert.match(res.stderr, message);
+  }
+  assert.equal(git(sync, "rev-parse", "HEAD"), head);
+  assert.equal(git(sync, "status", "--porcelain"), "");
+  await assert.rejects(fs.stat(path.join(home, ".ark")));
+
+  const plain = path.join(home, "plain");
+  await fs.mkdir(plain);
+  const res = await runCli(["restore", "--list", "--dir", plain], claudeDir, home);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /--list needs a git-backed repo, but ".*" is not one/);
+  assert.ok(res.stderr.includes(plain), res.stderr);
+});

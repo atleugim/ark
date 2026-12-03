@@ -21,7 +21,7 @@ export async function isGitBacked(dir: string): Promise<boolean> {
 function git(dir: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile("git", ["--literal-pathspecs", "--no-optional-locks", "-C", dir, ...args], { env: env && { ...process.env, ...env } }, (err, stdout, stderr) => {
-      if (err) reject(new Error(stderr.trim() || err.message));
+      if (err) reject(new Error(stderr.trim() || err.message, { cause: err }));
       else resolve(stdout);
     });
   });
@@ -57,6 +57,31 @@ export async function exportCommit(dir: string, rev: string): Promise<{ dir: str
     await cleanup();
     throw err;
   }
+}
+
+const BACKUP_SUBJECT = /^sync\(([^()]+)\): (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/;
+
+type Backup = { hash: string; date: string; tool: string };
+
+// Backup commits on HEAD, newest first. Local history only: it never fetches or pulls.
+// Subjects are matched strictly so a hand-written "sync(claude): fix typo" is not listed.
+export async function listBackups(dir: string, tool?: string): Promise<Backup[]> {
+  // `--verify -q` exits 1 both for an unborn HEAD and for a corrupt ref, so tell them apart by whether the branch ref file exists.
+  const hasHead = await git(dir, ["rev-parse", "--verify", "-q", "HEAD"]).then(() => true, async (err: Error) => {
+    if ((err.cause as { code?: unknown } | undefined)?.code !== 1) throw err;
+    const ref = (await git(dir, ["symbolic-ref", "-q", "HEAD"])).trim();
+    const refFile = path.resolve(dir, (await git(dir, ["rev-parse", "--git-path", ref])).trim());
+    if (await fs.stat(refFile).then(() => true, (e: unknown) => { if (isErrno(e, "ENOENT")) return false; throw e; })) throw err;
+    return false;
+  });
+  if (!hasHead) return [];
+  const rows: Backup[] = [];
+  for (const line of (await git(dir, ["log", "--format=%h%x09%s", "HEAD", "--"])).split("\n")) {
+    const tab = line.indexOf("\t");
+    const match = BACKUP_SUBJECT.exec(line.slice(tab + 1));
+    if (tab > 0 && match && (tool === undefined || match[1] === tool)) rows.push({ hash: line.slice(0, tab), date: match[2], tool: match[1] });
+  }
+  return rows;
 }
 
 export async function gitPull(dir: string): Promise<void> {
