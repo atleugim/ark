@@ -1533,3 +1533,130 @@ test("backup without --tool fails when no tool applies; --tool claude still work
   assert.equal(ok.code, 0);
   assert.equal(ok.stdout.trim(), "Nothing to sync.");
 });
+
+async function commitSetup(t: TestContext) {
+  const { home, claudeDir, sync } = await setup(t);
+  await initRepo(sync);
+  await writeFile(path.join(sync, "claude", "CLAUDE.md"), "A claude");
+  await writeFile(path.join(sync, "claude", "old.md"), "old");
+  await writeFile(path.join(sync, "agents", "skills", "a", "SKILL.md"), "A skill");
+  await writeFile(path.join(sync, "links.json"), JSON.stringify({ claude: [{ link: "alias", target: "a" }] }));
+  git(sync, "add", "-A");
+  git(sync, "commit", "-q", "-m", "A");
+  const first = git(sync, "rev-parse", "HEAD");
+  await writeFile(path.join(sync, "claude", "CLAUDE.md"), "B claude");
+  await writeFile(path.join(sync, "agents", "skills", "a", "SKILL.md"), "B skill");
+  await fs.rm(path.join(sync, "claude", "old.md"));
+  await fs.rm(path.join(sync, "links.json"));
+  git(sync, "add", "-A");
+  git(sync, "commit", "-q", "-m", "B");
+  const agents = path.join(home, ".agents");
+  return { home, claudeDir, sync, first, agents };
+}
+
+for (const pick of [(sha: string) => sha.slice(0, 7), (sha: string) => sha, () => "HEAD~1"]) {
+  test("restore --commit restores that commit and leaves the repo untouched", opts, async (t) => {
+    const { home, claudeDir, sync, first, agents } = await commitSetup(t);
+    const head = git(sync, "rev-parse", "HEAD");
+    const indexBefore = await fs.readFile(path.join(sync, ".git", "index"));
+    const child = path.join(home, "child-tmp");
+    await fs.mkdir(child);
+    const res = await runCli(["restore", "--tool", "claude", "--commit", pick(first), "--dir", sync], claudeDir, home, { TMPDIR: child });
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(await fs.readFile(path.join(claudeDir, "CLAUDE.md"), "utf8"), "A claude");
+    assert.equal(await fs.readFile(path.join(agents, "skills", "a", "SKILL.md"), "utf8"), "A skill");
+    assert.equal(await fs.readFile(path.join(claudeDir, "skills", "alias", "SKILL.md"), "utf8"), "A skill");
+    assert.equal(git(sync, "rev-parse", "HEAD"), head);
+    assert.equal(git(sync, "status", "--porcelain"), "");
+    assert.deepEqual(await fs.readFile(path.join(sync, ".git", "index")), indexBefore);
+    assert.deepEqual(await fs.readdir(child), []);
+  });
+}
+
+test("restore --commit does not pull", opts, async (t) => {
+  const { home, claudeDir, sync, first } = await commitSetup(t);
+  const bare = path.join(home, "remote.git");
+  git(home, "init", "-q", "--bare", "-b", "main", bare);
+  git(sync, "remote", "add", "origin", bare);
+  git(sync, "push", "-q", "origin", "main");
+  const clone = path.join(home, "clone");
+  git(home, "clone", "-q", bare, clone);
+  await writeFile(path.join(clone, "claude", "CLAUDE.md"), "C claude");
+  git(clone, "commit", "-q", "-am", "C");
+  git(clone, "push", "-q", "origin", "main");
+  const head = git(sync, "rev-parse", "HEAD");
+  const res = await runCli(["restore", "--tool", "claude", "--commit", first, "--dir", sync], claudeDir, home);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(git(sync, "rev-parse", "HEAD"), head);
+  assert.equal(await fs.readFile(path.join(claudeDir, "CLAUDE.md"), "utf8"), "A claude");
+});
+
+test("restore --commit honors --dry-run, --exclude and --prune", opts, async (t) => {
+  const { home, claudeDir, sync, first } = await commitSetup(t);
+  const dry = await runCli(["restore", "--tool", "claude", "--commit", first, "--dry-run", "--dir", sync], claudeDir, home);
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.match(dry.stdout, /would update: CLAUDE\.md/);
+  assert.equal(await fs.readFile(path.join(claudeDir, "CLAUDE.md"), "utf8"), "hello");
+  const res = await runCli(["restore", "--tool", "claude", "--commit", first, "--exclude", "old.md", "--dir", sync], claudeDir, home);
+  assert.equal(res.code, 0, res.stderr);
+  await assert.rejects(fs.stat(path.join(claudeDir, "old.md")));
+  await fs.writeFile(path.join(claudeDir, "CLAUDE.md"), "local");
+  await fs.writeFile(path.join(claudeDir, "settings.json"), "{}");
+  const pruned = await runCli(["restore", "--tool", "claude", "--commit", first, "--prune", "--dir", sync], claudeDir, home);
+  assert.equal(pruned.code, 0, pruned.stderr);
+  assert.equal(await fs.readFile(path.join(claudeDir, "CLAUDE.md"), "utf8"), "A claude");
+  await assert.rejects(fs.stat(path.join(claudeDir, "settings.json")));
+  assert.match(pruned.stdout, /Previous local files saved to/);
+});
+
+test("restore --commit with an unknown rev fails and changes nothing", opts, async (t) => {
+  const { home, claudeDir, sync } = await commitSetup(t);
+  const child = path.join(home, "child-tmp");
+  await fs.mkdir(child);
+  for (const rev of ["deadbeef", "--output=x"]) {
+    const res = await runCli(["restore", `--commit=${rev}`, "--dir", sync], claudeDir, home, { TMPDIR: child });
+    assert.notEqual(res.code, 0);
+    assert.ok(res.stderr.includes(rev), res.stderr);
+  }
+  assert.equal(await fs.readFile(path.join(claudeDir, "CLAUDE.md"), "utf8"), "hello");
+  await assert.rejects(fs.stat(path.join(home, ".agents")));
+  await assert.rejects(fs.stat(path.join(home, ".ark", "backups")));
+  assert.equal(git(sync, "status", "--porcelain"), "");
+  assert.deepEqual(await fs.readdir(child), []);
+});
+
+test("restore --commit cleans its temp dir when restore fails after the export", opts, async (t) => {
+  const { home, claudeDir, sync, first } = await commitSetup(t);
+  const child = path.join(home, "child-tmp");
+  await fs.mkdir(child);
+  const res = await runCli(["restore", "--tool", "opencode", "--commit", first, "--dir", sync], claudeDir, home, { TMPDIR: child });
+  assert.notEqual(res.code, 0);
+  assert.ok(res.stderr.includes(first), res.stderr);
+  assert.ok(!res.stderr.includes(child), res.stderr);
+  assert.deepEqual(await fs.readdir(child), []);
+});
+
+test("--commit is rejected with backup, init, an empty value, a dash rev and a non-git dir", opts, async (t) => {
+  const { home, claudeDir, sync } = await plainSetup(t);
+  const child = path.join(home, "child-tmp");
+  await fs.mkdir(child);
+  const cases: { args: string[]; message: RegExp }[] = [
+    { args: ["backup", "--commit", "X"], message: /--commit only applies to restore/ },
+    { args: ["init", "https://example.invalid/r.git", "--commit", "X"], message: /--commit only applies to restore/ },
+    { args: ["restore", "--commit=-x"], message: /--commit: invalid revision "-x"/ },
+    { args: ["restore", "--commit", ""], message: /--commit needs a revision/ },
+    { args: ["restore", "--commit", "HEAD"], message: /--commit needs a git-backed repo, but ".*" is not one/ },
+  ];
+  for (const { args, message } of cases) {
+    const res = await runCli([...args, "--dir", sync], claudeDir, home, { TMPDIR: child });
+    assert.notEqual(res.code, 0, args.join(" "));
+    assert.match(res.stderr, message);
+  }
+  const nonGit = await runCli(["restore", "--commit", "HEAD", "--dir", sync], claudeDir, home);
+  assert.ok(nonGit.stderr.includes(sync), nonGit.stderr);
+  assert.equal(await fs.readFile(path.join(claudeDir, "rules", "a.md"), "utf8"), "rule");
+  assert.deepEqual(await fs.readdir(sync), []);
+  assert.deepEqual(await fs.readdir(child), []);
+  await assert.rejects(fs.stat(path.join(home, ".ark")));
+  await assert.rejects(fs.stat(path.join(home, ".agents")));
+});
