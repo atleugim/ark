@@ -17,13 +17,14 @@ try {
 }
 const opts = { skip: hasGit ? false : "git is not installed" };
 
+// Not os.devNull: git on Windows cannot open its "\\\\.\\nul" form, but understands /dev/null.
 const gitEnv = {
   GIT_AUTHOR_NAME: "t",
   GIT_AUTHOR_EMAIL: "t@example.com",
   GIT_COMMITTER_NAME: "t",
   GIT_COMMITTER_EMAIL: "t@example.com",
-  GIT_CONFIG_GLOBAL: os.devNull,
-  GIT_CONFIG_SYSTEM: os.devNull,
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_SYSTEM: "/dev/null",
 };
 
 async function tmp(t: TestContext): Promise<string> {
@@ -1777,4 +1778,57 @@ test("--list is rejected with incompatible options and with a non-git dir", opts
   assert.notEqual(res.code, 0);
   assert.match(res.stderr, /--list needs a git-backed repo, but ".*" is not one/);
   assert.ok(res.stderr.includes(plain), res.stderr);
+});
+
+const winOpts = { skip: opts.skip || (process.platform === "win32" ? false : "Windows only") };
+
+// Git for Windows ships core.autocrlf=true; safecrlf=true is the strictest user setting ark has to work with.
+async function autocrlfEnv(home: string): Promise<NodeJS.ProcessEnv> {
+  const config = path.join(home, "autocrlf.gitconfig");
+  await writeFile(config, "[core]\n\tautocrlf = true\n\tsafecrlf = true\n");
+  return { GIT_CONFIG_GLOBAL: config };
+}
+
+test("init, restore and restore --commit keep LF files with core.autocrlf=true", winOpts, async (t) => {
+  const { home, claudeDir } = await setup(t);
+  const env = await autocrlfEnv(home);
+  const seed = path.join(home, "seed");
+  const bare = path.join(home, "remote.git");
+  const local = path.join(claudeDir, "CLAUDE.md");
+  await initRepo(seed);
+  await writeFile(path.join(seed, "claude", "CLAUDE.md"), "one\ntwo\n");
+  git(seed, "add", "-A");
+  git(seed, "commit", "-qm", "first");
+  const first = git(seed, "rev-parse", "HEAD");
+  git(home, "clone", "-q", "--bare", seed, bare);
+
+  const sync = path.join(home, "cloned");
+  const init = await runCli(["init", bare, "--dir", sync], claudeDir, home, env);
+  assert.equal(init.code, 0, init.stderr);
+  assert.equal(await fs.readFile(path.join(sync, "claude", "CLAUDE.md"), "utf8"), "one\ntwo\n");
+
+  await writeFile(path.join(seed, "claude", "CLAUDE.md"), "one\ntwo\nthree\n");
+  git(seed, "commit", "-qam", "second");
+  git(seed, "push", "-q", bare, "main");
+  const pulled = await runCli(["restore", "--dir", sync], claudeDir, home, env);
+  assert.equal(pulled.code, 0, pulled.stderr);
+  assert.equal(await fs.readFile(local, "utf8"), "one\ntwo\nthree\n");
+
+  const old = await runCli(["restore", "--dir", sync, "--tool", "claude", "--commit", first], claudeDir, home, env);
+  assert.equal(old.code, 0, old.stderr);
+  assert.equal(await fs.readFile(local, "utf8"), "one\ntwo\n");
+});
+
+test("backup commits a CRLF file as LF with core.autocrlf=true", winOpts, async (t) => {
+  const { home, claudeDir, sync } = await setup(t);
+  const env = await autocrlfEnv(home);
+  await initRepo(sync);
+  await writeFile(path.join(claudeDir, "CLAUDE.md"), "one\r\ntwo\r\n");
+  const res = await runCli(["backup", "--dir", sync], claudeDir, home, env);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(git(sync, "ls-files", "--eol", "claude/CLAUDE.md"), /^i\/lf\s+w\/crlf/);
+
+  const again = await runCli(["backup", "--dir", sync], claudeDir, home, env);
+  assert.equal(again.code, 0, again.stderr);
+  assert.equal(git(sync, "rev-list", "--count", "HEAD"), "1");
 });
