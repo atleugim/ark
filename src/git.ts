@@ -16,11 +16,16 @@ export async function isGitBacked(dir: string): Promise<boolean> {
   }
 }
 
+// Git for Windows defaults to core.autocrlf=true, which would check files out as CRLF and restore would copy them that way.
+// "input" still commits CRLF as LF but never converts on checkout. safecrlf=true would reject that one-way conversion.
+// Passed per call, so no git config is written; other platforms keep the user's settings.
+const lineEndings = process.platform === "win32" ? ["-c", "core.autocrlf=input", "-c", "core.safecrlf=false"] : [];
+
 // Literal pathspecs keep synced file names from being read as pathspec magic; no optional
 // locks keeps read-only calls (status) from refreshing .git/index.
 function git(dir: string, args: string[], env?: NodeJS.ProcessEnv, input?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = execFile("git", ["--literal-pathspecs", "--no-optional-locks", "-C", dir, ...args], { env: env && { ...process.env, ...env } }, (err, stdout, stderr) => {
+    const child = execFile("git", [...lineEndings, "--literal-pathspecs", "--no-optional-locks", "-C", dir, ...args], { env: env && { ...process.env, ...env } }, (err, stdout, stderr) => {
       if (err) reject(new Error(stderr.trim() || err.message, { cause: err }));
       else resolve(stdout);
     });
@@ -35,7 +40,7 @@ function git(dir: string, args: string[], env?: NodeJS.ProcessEnv, input?: strin
 // Run without a shell and without -C: the target folder does not exist yet. "--" keeps a URL from being read as an option.
 export function gitClone(url: string, dir: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    execFile("git", ["clone", "--", url, dir], (err, _stdout, stderr) => {
+    execFile("git", [...lineEndings, "clone", "--", url, dir], (err, _stdout, stderr) => {
       if (err) reject(new Error(stderr.trim() || err.message));
       else resolve();
     });
