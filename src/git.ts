@@ -18,12 +18,17 @@ export async function isGitBacked(dir: string): Promise<boolean> {
 
 // Literal pathspecs keep synced file names from being read as pathspec magic; no optional
 // locks keeps read-only calls (status) from refreshing .git/index.
-function git(dir: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
+function git(dir: string, args: string[], env?: NodeJS.ProcessEnv, input?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile("git", ["--literal-pathspecs", "--no-optional-locks", "-C", dir, ...args], { env: env && { ...process.env, ...env } }, (err, stdout, stderr) => {
+    const child = execFile("git", ["--literal-pathspecs", "--no-optional-locks", "-C", dir, ...args], { env: env && { ...process.env, ...env } }, (err, stdout, stderr) => {
       if (err) reject(new Error(stderr.trim() || err.message, { cause: err }));
       else resolve(stdout);
     });
+    if (input !== undefined) {
+      // If git exits before reading everything, the callback above reports why; the broken pipe adds nothing.
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(input);
+    }
   });
 }
 
@@ -88,15 +93,34 @@ export async function gitPull(dir: string): Promise<void> {
   await git(dir, ["pull", "--ff-only"]);
 }
 
+// Windows limits a whole command line to 32767 characters, and `git status` cannot read its paths from stdin.
+const MAX_PATHS_LENGTH = 16_000;
+
+function batchPaths(paths: string[]): string[][] {
+  const batches: string[][] = [];
+  let length = Infinity;
+  for (const file of paths) {
+    // Each path also takes a separating space and maybe a pair of quotes.
+    length += file.length + 3;
+    if (length > MAX_PATHS_LENGTH) {
+      batches.push([]);
+      length = file.length + 3;
+    }
+    batches[batches.length - 1].push(file);
+  }
+  return batches;
+}
+
 // `paths` are the allowlisted files only, so stray or secret files in the sync folder are never committed.
 // Status leaves out gitignored files, which `git add` would otherwise reject.
 async function changedPaths(dir: string, paths: string[]): Promise<string[]> {
-  if (paths.length === 0) return [];
-  const entries = (await git(dir, ["status", "--porcelain", "-z", "--", ...paths])).split("\0").filter(Boolean);
   const changed: string[] = [];
-  for (let i = 0; i < entries.length; i++) {
-    changed.push(entries[i].slice(3));
-    if (/[RC]/.test(entries[i].slice(0, 2))) i++; // rename/copy entries are followed by the original path
+  for (const batch of batchPaths(paths)) {
+    const entries = (await git(dir, ["status", "--porcelain", "-z", "--", ...batch])).split("\0").filter(Boolean);
+    for (let i = 0; i < entries.length; i++) {
+      changed.push(entries[i].slice(3));
+      if (/[RC]/.test(entries[i].slice(0, 2))) i++; // rename/copy entries are followed by the original path
+    }
   }
   return changed;
 }
@@ -109,8 +133,10 @@ export async function commitAndPush(dir: string, tool: string, paths: string[]):
   const changed = await changedPaths(dir, paths);
   const committed = changed.length > 0;
   if (committed) {
-    await git(dir, ["add", "-A", "--", ...changed]);
-    await git(dir, ["commit", "-m", `sync(${tool}): ${new Date().toISOString()}`, "--", ...changed]);
+    const fromStdin = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+    const input = changed.join("\0");
+    await git(dir, ["add", "-A", ...fromStdin], undefined, input);
+    await git(dir, ["commit", "-m", `sync(${tool}): ${new Date().toISOString()}`, ...fromStdin], undefined, input);
   }
   const remotes = (await git(dir, ["remote"])).split("\n");
   if (!remotes.includes("origin")) {
