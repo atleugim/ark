@@ -209,6 +209,26 @@ test("backup with no changes creates no extra commit", opts, async (t) => {
   assert.equal(git(sync, "rev-list", "--count", "HEAD"), "1");
 });
 
+// Windows rejects a command line over 32767 characters (spawn ENAMETOOLONG).
+test("backup commits and removes more paths than fit in one command line", opts, async (t) => {
+  const { home, claudeDir, sync } = await setup(t);
+  await initRepo(sync);
+  const folder = path.join(claudeDir, "skills", "many");
+  await fs.mkdir(folder, { recursive: true });
+  const names = Array.from({ length: 400 }, (_, i) => `${"long-name-".repeat(9)}${i}.md`);
+  await Promise.all(names.map((name) => fs.writeFile(path.join(folder, name), name)));
+  const added = await runCli(["backup", "--dir", sync], claudeDir, home);
+  assert.equal(added.code, 0, added.stderr);
+  assert.equal(git(sync, "ls-files", "claude/skills/many").split("\n").length, names.length);
+
+  await fs.rm(folder, { recursive: true });
+  await fs.writeFile(path.join(claudeDir, "skills", "keep.md"), "keep");
+  const removed = await runCli(["backup", "--dir", sync], claudeDir, home);
+  assert.equal(removed.code, 0, removed.stderr);
+  assert.equal(git(sync, "ls-files", "claude/skills"), "claude/skills/keep.md");
+  assert.equal(git(sync, "status", "--porcelain"), "");
+});
+
 test("backup sends the commit to origin", opts, async (t) => {
   const { home, claudeDir, sync } = await setup(t);
   const bare = path.join(home, "remote.git");
