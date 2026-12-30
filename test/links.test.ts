@@ -87,3 +87,25 @@ test("restore ignores a manifest that has no key for the tool", async () => {
     });
   }
 });
+
+// On Windows without Developer Mode or admin rights this goes through the junction fallback.
+test("restore creates a working skill link without special permissions", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ark-links-"));
+  try {
+    const [home, agents, sync] = ["home", "agents", "sync"].map((name) => path.join(root, name));
+    const target = { tool: "fake", home, dir: "skills" };
+    const links = [{ link: "alias", target: "real" }];
+    await fs.mkdir(path.join(agents, "skills", "real"), { recursive: true });
+    await fs.writeFile(path.join(agents, "skills", "real", "SKILL.md"), "real");
+    await fs.mkdir(sync);
+    await writeLinksManifest(sync, "fake", links, false);
+
+    assert.deepEqual(await restoreSkillLinks(sync, target, agents, false), [{ file: path.join("skills", "alias"), kind: "link" }]);
+    assert.equal(await fs.readFile(path.join(home, "skills", "alias", "SKILL.md"), "utf8"), "real");
+    // The next backup records it again and the next restore leaves it alone.
+    assert.deepEqual(await scanSkillLinks(target, agents), links);
+    assert.deepEqual(await restoreSkillLinks(sync, target, agents, false), []);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
